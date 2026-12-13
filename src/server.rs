@@ -95,21 +95,25 @@ impl Gate {
         // THE most important line in fidroh: the binding is built from what QUIC
         // proved (peer) and who WE are (server_id), never from bytes the client sent.
         let challenge = binding(&nonce, &peer, &self.server_id);
-        let result = verify(&a, cred, RP_ID, &challenge);
+        // Verify, then store the new counter, only if nobody else logged in with it
+        // meanwhile. Both must pass before the client is told anything.
+        let result = verify(&a, cred, RP_ID, &challenge)
+            .map_err(anyhow::Error::from)
+            .and_then(|new_count| {
+                if new_count != cred.sign_count
+                    && !self
+                        .store
+                        .bump_counter(&a.credential_id, cred.sign_count, new_count)?
+                {
+                    bail!("sign counter changed during login (possible replay)");
+                }
+                Ok(())
+            });
 
         // Reply BEFORE propagating the error, so a denied client gets an answer.
         write_msg(&mut send, &Msg::AuthResult { ok: result.is_ok() }).await?;
         send.finish()?;
-        let new_count = result?;
-
-        // 3. Save the new counter, only if nobody else logged in with it meanwhile.
-        if new_count != cred.sign_count
-            && !self
-                .store
-                .bump_counter(&a.credential_id, cred.sign_count, new_count)?
-        {
-            bail!("sign counter changed during login (possible replay)");
-        }
+        result?;
         Ok(device.routes)
     }
 }

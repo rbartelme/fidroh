@@ -2,14 +2,20 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::pipe::splice;
 use crate::proto::{Msg, read_msg, write_msg};
+
+/// How long a new stream may take to name its route, and the upstream to accept the connection.
+/// After that the stream carries raw bytes and may stay open as long as the app likes.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Server side: each new stream on this connection is one browser TCP connection on the laptop.
 pub async fn serve_streams(conn: Connection, upstream: SocketAddr, routes: Vec<String>) {
@@ -31,7 +37,10 @@ async fn handle_stream(
     upstream: SocketAddr,
     routes: &[String],
 ) -> Result<()> {
-    let Msg::OpenRoute { name } = read_msg(&mut recv).await? else {
+    let first = timeout(SETUP_TIMEOUT, read_msg(&mut recv))
+        .await
+        .context("stream opened but no route requested")??;
+    let Msg::OpenRoute { name } = first else {
         bail!("expected OpenRoute");
     };
     // Only "web" exists for now, and only for laptops enrolled with it.
@@ -44,10 +53,14 @@ async fn handle_stream(
         send.finish()?;
         return Ok(());
     }
-    let tcp = match TcpStream::connect(upstream).await {
+    let connected = match timeout(SETUP_TIMEOUT, TcpStream::connect(upstream)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    };
+    let tcp = match connected {
         Ok(tcp) => tcp,
         Err(e) => {
-            eprintln!("upstream {upstream}: {e}"); // the detail stays in the server log
+            warn!(%upstream, "upstream unavailable: {e}"); // the detail stays in the server log
             let reply = Msg::RouteResult {
                 ok: false,
                 reason: "upstream unavailable".into(),

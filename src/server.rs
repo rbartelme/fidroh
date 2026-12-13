@@ -152,10 +152,14 @@ pub async fn serve(data_dir: &Path, upstream: SocketAddr) -> Result<()> {
     ep.online().await;
     println!("serving, endpoint id:\n{}", ep.id());
     info!(%upstream, "forwarding authenticated streams");
-    if TcpStream::connect(upstream).await.is_err() {
+    let router = spawn_gate(ep, Arc::new(store), upstream);
+
+    // Only a hint for the operator, so it must never hold up serving: a firewalled
+    // port can leave a connect hanging instead of refusing it.
+    let probe = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(upstream)).await;
+    if !matches!(probe, Ok(Ok(_))) {
         warn!(%upstream, "nothing is answering upstream yet; routes will fail until it's up");
     }
-    let router = spawn_gate(ep, Arc::new(store), upstream);
 
     // systemd stops a service with SIGTERM, so it gets the same clean exit as Ctrl-C.
     let mut term = signal(SignalKind::terminate())?;

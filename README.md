@@ -13,9 +13,9 @@ browser → 127.0.0.1:8443 (fidroh connect) → iroh/QUIC → fidroh serve → 1
 ```
 
 1. The laptop dials the server by its **endpoint id** (a public key). iroh punches through NAT, or falls back to an encrypted relay.
-2. The server drops any laptop whose endpoint id isn't enrolled, before anything else happens.
+2. The server drops any laptop whose endpoint id isn't enrolled, right after the encrypted handshake and before any challenge is sent.
 3. The server sends a fresh challenge. The laptop's security key signs it, together with **both endpoint ids**, so a signature is useless from another laptop or against another server.
-4. The server verifies the signature (ES256 or EdDSA), the PIN and touch flags, and a rising sign counter.
+4. The server verifies the signature (ES256 or EdDSA), the PIN and touch flags, and a rising sign counter (some keys don't keep one; those always report 0).
 5. Each browser connection becomes its own QUIC stream, forwarded to your app.
 
 ## What it protects against
@@ -26,7 +26,7 @@ browser → 127.0.0.1:8443 (fidroh connect) → iroh/QUIC → fidroh serve → 1
 | Stolen laptop, no security key | FIDO2 signature required |
 | Stolen security key, no laptop | Credentials are bound to one enrolled laptop |
 | Stolen key, PIN unknown | PIN required; the key locks after 8 wrong tries |
-| Replayed login | Fresh challenge each time, and the sign counter must rise |
+| Replayed login | Fresh challenge each time; on keys that keep a sign counter, it must rise |
 | Login relayed to another server | The signature covers the server's id |
 | Eavesdropping, including relays | End-to-end QUIC/TLS 1.3 between the two endpoints |
 
@@ -48,6 +48,8 @@ cargo install --path .
 cargo install --path . --no-default-features
 ```
 
+**Post-quantum key exchange** (optional; also needs `cmake`): add `--features pq` on *both* machines. The tunnel then uses hybrid X25519MLKEM768, so traffic recorded today stays private even from a future quantum computer. See [CRYPTO.md](CRYPTO.md).
+
 ## Setup
 
 On the **server**, print its id:
@@ -68,12 +70,25 @@ Carry the token to the **server's console** (it contains only public data) and e
 fidroh enroll my-laptop fidroh1:…
 ```
 
+Both commands print a short **fingerprint**. If the two match, the token arrived intact.
+
+A backup security key is the same two steps again, with the same name.
+
 ## Daily use
 
 Server (leave it running; your app listens on 127.0.0.1:4000):
 
 ```bash
 fidroh serve --upstream 127.0.0.1:4000
+```
+
+To run it as a service, see [`contrib/fidroh.service`](contrib/fidroh.service). In a `pq` build, add `--require-pq-kex` to refuse laptops that don't negotiate the hybrid key exchange.
+
+Manage laptops from the server's console:
+
+```bash
+fidroh devices            # who is enrolled
+fidroh remove my-laptop   # its next login is denied
 ```
 
 Laptop:
@@ -105,12 +120,10 @@ RUST_LOG=fidroh=debug,iroh=info fidroh serve …  # plus iroh networking
 
 The security key must be passed through from Windows with [usbipd-win](https://github.com/dorssel/usbipd-win): `usbipd bind` once, then `usbipd attach --wsl --hardware-id 1050:0407` per session, and give your user access to its `/dev/hidraw*` device.
 
-## Roadmap
+## More
 
-- `fidroh devices` / `fidroh remove` (today: delete from `fidroh.db` by hand)
-- Multiple named routes per server (e.g. `web`, `db`)
-- End the session when the security key is unplugged
-- Native Windows client via the Windows WebAuthn API
+- [ROADMAP.md](ROADMAP.md): what's planned, version by version
+- [CRYPTO.md](CRYPTO.md): every cryptographic primitive in use, and the post-quantum plan
 
 ## License
 

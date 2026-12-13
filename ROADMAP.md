@@ -22,19 +22,34 @@ See [CRYPTO.md](CRYPTO.md) for the cryptography behind the post-quantum items.
 - [x] Clear error when the server can't be reached
 - [x] Hardened systemd unit (`contrib/fidroh.service`)
 - [x] Login handshake split into `login.rs` with a pluggable signer
-- [ ] Shared test kit (`src/testkit.rs`) for the software test key
-- [ ] Integration tests with real iroh in-process and no hardware:
+- [x] Shared test kit (`src/testkit.rs`) for the software test key
+- [x] Integration tests with real iroh in-process and no hardware:
   - an enrolled key logs in and bytes round-trip intact
   - a stranger is rejected
+  - a wrong security key and a replayed counter are denied
 - [ ] Install the systemd unit on a real server and re-enroll
 
-## 0.1.2: Post-quantum transport
+## 0.1.2: Post-quantum transport and review fixes
 
-- [ ] Hybrid **X25519MLKEM768** key exchange: opt in now via iroh `tls-aws-lc-rs` + rustls `prefer-post-quantum`, or take iroh's default once it ships
-- [ ] `--require-pq-kex`: refuse classical-only handshakes, using iroh's enforce option
-- [ ] Rerun the stranger test with PQ on (iroh reports a close bug with hybrid handshakes, noq#892)
+Post-quantum transport:
+
+- [x] Hybrid **X25519MLKEM768** key exchange, opt-in with the `pq` cargo feature (iroh `tls-aws-lc-rs`, group order set by fidroh). Goes away once iroh ships it as the default
+- [x] `--require-pq-kex`: refuse classical-only handshakes. Checks the negotiated group itself; switch to iroh's enforce option when it exists
+- [x] Rerun the stranger test with PQ on (iroh reports a close bug with hybrid handshakes, noq#892): passes with iroh 1.3.0
 - [ ] Phone-hotspot test (the PQ ClientHello spans two packets)
-- [ ] `CRYPTO.md` in the repo, linked from the README
+- [x] `CRYPTO.md` in the repo, linked from the README
+
+Fixes from the design review:
+
+- [x] Sign counter stored before the client is told the result
+- [x] Unknown devices no longer write to the audit table
+- [x] Public key checked at enrollment; `register` and `enroll` print a fingerprint
+- [x] `serve` shuts down cleanly on SIGTERM, and no longer waits on a hung upstream before accepting logins
+- [x] `devices` and `remove` don't create a database; `enroll` refuses to rename a device or reuse a credential
+- [x] Time limits on opening a route and reaching upstream
+- [x] CI: tests and clippy for the server, laptop and `pq` builds
+- [ ] Token checksum inside the token itself (a format change, so it waits for `fidroh2:`)
+- [ ] Prune or cap the audit table (enrolled devices can still add a row per failed login)
 
 ## 0.1.3: Running under another program
 

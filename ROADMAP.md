@@ -48,8 +48,6 @@ Fixes from the design review:
 - [x] `devices` and `remove` don't create a database; `enroll` refuses to rename a device or reuse a credential
 - [x] Time limits on opening a route and reaching upstream
 - [x] CI: tests and clippy for the server, laptop and `pq` builds
-- [ ] Token checksum inside the token itself (a format change, so it waits for `fidroh2:`)
-- [ ] Prune or cap the audit table (enrolled devices can still add a row per failed login)
 
 ## 0.1.3: Running under another program
 
@@ -66,6 +64,7 @@ Fixes from the design review:
 - [ ] `fidroh remove` ends that device's live sessions
 - [ ] `--max-session <duration>`
 - [ ] Caps on connections and streams per device, plus rate limits on login attempts
+- [ ] Prune or cap the audit table (enrolled devices can still add a row per failed login)
 - [ ] Reject non-enrolled peers during the handshake (iroh `after_handshake` hook)
 
 ## 0.1.5: Quality of life
@@ -82,6 +81,7 @@ Fixes from the design review:
 Changes the token format (`fidroh2:`), the database (a `kind` column) and the wire protocol (new message types).
 
 - [ ] `Authenticator` trait: the YubiKey code becomes one implementation
+- [ ] Checksum inside the `fidroh2:` token, so a damaged token is refused instead of relying on the fingerprint
 - [ ] **Software key**: Ed25519 in a passphrase-encrypted file (Argon2id + ChaCha20-Poly1305)
 - [ ] **SSH agent** (1Password, Secretive, gpg-agent): SSHSIG signatures with namespace `fidroh`
 - [ ] `fidroh devices` shows each device's kind

@@ -45,6 +45,11 @@ pub async fn connect(data_dir: &Path, server: EndpointId, listen: SocketAddr) ->
     let conn = ep.connect(server, ALPN).await.context(
         "couldn't reach the server: is `fidroh serve` running there, with this id (`fidroh id` on the server)?",
     )?;
+    #[cfg(feature = "pq")]
+    tracing::info!(
+        group = ?crate::node::pq::kex_group(&conn),
+        "key exchange"
+    );
     login(&conn, me, server, |challenge, cred_id| {
         let pin = rpassword::prompt_password("FIDO2 PIN: ")?;
         authenticator::sign(&pin, challenge, cred_id)

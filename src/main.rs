@@ -37,6 +37,11 @@ enum Cmd {
         /// Where to forward authenticated traffic, e.g. 127.0.0.1:4000
         #[arg(long)]
         upstream: SocketAddr,
+        /// Refuse laptops that don't negotiate the hybrid post-quantum key exchange
+        /// (X25519MLKEM768). Laptops must be built with the `pq` feature too.
+        #[cfg(feature = "pq")]
+        #[arg(long)]
+        require_pq_kex: bool,
     },
     /// device: log in to a server and open the tunnel locally.
     #[cfg(feature = "hardware")]
@@ -77,7 +82,13 @@ async fn main() -> Result<()> {
         Cmd::Enroll { name, token } => fidroh::server::enroll(&dir, &name, &token),
         Cmd::Devices => fidroh::server::devices(&dir),
         Cmd::Remove { name } => fidroh::server::remove(&dir, &name),
-        Cmd::Serve { upstream } => fidroh::server::serve(&dir, upstream).await,
+        #[cfg(feature = "pq")]
+        Cmd::Serve {
+            upstream,
+            require_pq_kex,
+        } => fidroh::server::serve(&dir, upstream, require_pq_kex).await,
+        #[cfg(not(feature = "pq"))]
+        Cmd::Serve { upstream } => fidroh::server::serve(&dir, upstream, false).await,
         #[cfg(feature = "hardware")]
         Cmd::Connect { server, listen } => fidroh::client::connect(&dir, server, listen).await,
     }

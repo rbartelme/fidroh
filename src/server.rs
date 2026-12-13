@@ -25,6 +25,8 @@ struct Gate {
     server_id: [u8; 32],
     store: Arc<Store>,
     upstream: SocketAddr,
+    #[cfg_attr(not(feature = "pq"), allow(dead_code))]
+    require_pq_kex: bool,
 }
 
 impl ProtocolHandler for Gate {
@@ -32,6 +34,19 @@ impl ProtocolHandler for Gate {
         let peer: [u8; 32] = *conn.remote_id().as_bytes();
         let who = conn.remote_id().to_string();
         let who = &who[..8];
+
+        // With --require-pq-kex, a classical key exchange is refused before anything else:
+        // traffic on it could be recorded now and decrypted by a quantum computer later.
+        #[cfg(feature = "pq")]
+        {
+            let group = crate::node::pq::kex_group(&conn);
+            tracing::debug!(peer = who, ?group, "key exchange");
+            if self.require_pq_kex && !crate::node::pq::is_hybrid(&conn) {
+                warn!(peer = who, ?group, "denied: classical key exchange");
+                conn.close(3u32.into(), b"post-quantum key exchange required");
+                return Ok(());
+            }
+        }
 
         // Unknown laptops are dropped here, before they ever get a challenge. They go
         // to the log but not the audit table: a stranger must not be able to grow the database.
@@ -135,24 +150,34 @@ impl Gate {
 }
 
 /// Start accepting fidroh logins on `ep`. Split from `serve` so tests can pass their own endpoint.
-pub fn spawn_gate(ep: Endpoint, store: Arc<Store>, upstream: SocketAddr) -> Router {
+/// `require_pq_kex` only has an effect in builds with the `pq` feature.
+pub fn spawn_gate(
+    ep: Endpoint,
+    store: Arc<Store>,
+    upstream: SocketAddr,
+    require_pq_kex: bool,
+) -> Router {
     let gate = Gate {
         server_id: *ep.id().as_bytes(),
         store,
         upstream,
+        require_pq_kex,
     };
     Router::builder(ep).accept(ALPN, gate).spawn()
 }
 
 /// `fidroh serve`: run the gate until Ctrl-C or SIGTERM.
-pub async fn serve(data_dir: &Path, upstream: SocketAddr) -> Result<()> {
+pub async fn serve(data_dir: &Path, upstream: SocketAddr, require_pq_kex: bool) -> Result<()> {
     crate::keys::private_dir(data_dir)?;
     let store = Store::open(&data_dir.join("fidroh.db"))?;
     let ep = bind_endpoint(data_dir).await?;
     ep.online().await;
     println!("serving, endpoint id:\n{}", ep.id());
     info!(%upstream, "forwarding authenticated streams");
-    let router = spawn_gate(ep, Arc::new(store), upstream);
+    if require_pq_kex {
+        info!("refusing laptops that don't negotiate X25519MLKEM768");
+    }
+    let router = spawn_gate(ep, Arc::new(store), upstream, require_pq_kex);
 
     // Only a hint for the operator, so it must never hold up serving: a firewalled
     // port can leave a connect hanging instead of refusing it.
@@ -248,9 +273,9 @@ mod tests {
     use crate::routes::forward_one;
     use crate::testkit::SoftKey;
 
-    /// An endpoint that only talks over local sockets.
+    /// An endpoint that only talks over local sockets, with fidroh's own key exchange policy.
     async fn endpoint() -> Endpoint {
-        Endpoint::builder(presets::Minimal)
+        crate::node::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .bind()
             .await
@@ -281,12 +306,21 @@ mod tests {
 
     impl Rig {
         async fn new() -> Self {
+            Self::with(endpoint().await, false).await
+        }
+
+        async fn with(laptop: Endpoint, require_pq_kex: bool) -> Self {
             let store = Arc::new(Store::in_memory().unwrap());
-            let router = spawn_gate(endpoint().await, store.clone(), echo_upstream().await);
+            let router = spawn_gate(
+                endpoint().await,
+                store.clone(),
+                echo_upstream().await,
+                require_pq_kex,
+            );
             Rig {
                 router,
                 store,
-                laptop: endpoint().await,
+                laptop,
             }
         }
 
@@ -382,5 +416,47 @@ mod tests {
         let err = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap_err(); // counter 1 again
         assert!(format!("{err:#}").contains("login denied"), "got {err:#}");
         assert_eq!(rig.stored_counter(), 1);
+    }
+
+    /// A laptop built without the `pq` feature: classical key exchange only.
+    #[cfg(feature = "pq")]
+    async fn classical_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn pq_builds_negotiate_hybrid_kex() {
+        let rig = Rig::with(endpoint().await, true).await;
+        rig.enroll(&SoftKey::new(Alg::EdDsa));
+        let conn = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap();
+        assert_eq!(
+            crate::node::pq::kex_group(&conn),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn classical_laptop_still_connects_by_default() {
+        let rig = Rig::with(classical_endpoint().await, false).await;
+        rig.enroll(&SoftKey::new(Alg::EdDsa));
+        let conn = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap();
+        assert!(!crate::node::pq::is_hybrid(&conn));
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn require_pq_kex_refuses_classical_laptop() {
+        let rig = Rig::with(classical_endpoint().await, true).await;
+        rig.enroll(&SoftKey::new(Alg::EdDsa)); // enrolled, and still refused
+        let err = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no challenge"), "got {err:#}");
+        assert_eq!(rig.stored_counter(), 0);
     }
 }

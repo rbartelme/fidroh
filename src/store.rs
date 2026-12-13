@@ -20,6 +20,14 @@ pub enum StoreError {
     BadId(usize),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("no database at {0}: nothing has been enrolled on this machine")]
+    Missing(String),
+    #[error("this device is already enrolled as {0:?}; use that name to add another key to it")]
+    EnrolledAs(String),
+    #[error("the name {0:?} is taken by another device")]
+    NameTaken(String),
+    #[error("this security key credential is already enrolled")]
+    DuplicateCredential,
 }
 
 /// One enrolled device.
@@ -66,6 +74,15 @@ impl Store {
         Self::init(Connection::open(path)?)
     }
 
+    /// Like `open`, but for commands that only read or remove: a missing database
+    /// is an error instead of being created.
+    pub fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        if !path.exists() {
+            return Err(StoreError::Missing(path.display().to_string()));
+        }
+        Self::open(path)
+    }
+
     /// A throwaway database for tests.
     pub fn in_memory() -> Result<Self, StoreError> {
         Self::init(Connection::open_in_memory()?)
@@ -79,8 +96,9 @@ impl Store {
         Ok(Store { db: Mutex::new(db) })
     }
 
-    /// Adds a device (or updates its name and routes) and attaches one credential.
-    /// Call it once per security key, so a backup YubiKey is just a second call.
+    /// Adds a device (or updates its routes) and attaches one credential.
+    /// Call it once per security key, so a backup YubiKey is just a second call
+    /// with the same name. A different name is refused rather than renaming the device.
     pub fn enroll(
         &self,
         endpoint_id: &[u8; 32],
@@ -92,6 +110,36 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut db = self.db.lock().unwrap(); // only fails if another thread panicked mid-query
         let tx = db.transaction()?;
+        // Check by hand what the schema would also refuse, to say which rule was broken.
+        let enrolled_as: Option<String> = tx
+            .query_row(
+                "SELECT name FROM devices WHERE endpoint_id = ?1",
+                params![&endpoint_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match enrolled_as {
+            Some(existing) if existing != name => return Err(StoreError::EnrolledAs(existing)),
+            Some(_) => {}
+            None => {
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM devices WHERE name = ?1)",
+                    params![name],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    return Err(StoreError::NameTaken(name.to_string()));
+                }
+            }
+        }
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE credential_id = ?1)",
+            params![credential_id],
+            |r| r.get(0),
+        )?;
+        if duplicate {
+            return Err(StoreError::DuplicateCredential);
+        }
         tx.execute(
             "INSERT INTO devices (endpoint_id, name, routes, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(endpoint_id) DO UPDATE SET name = excluded.name, routes = excluded.routes",
@@ -358,7 +406,37 @@ mod tests {
     fn duplicate_name_rejected() {
         let s = enrolled();
         let result = s.enroll(&OTHER, "laptop", &web(), b"cred-o", Alg::EdDsa, &[9; 32]);
-        assert!(result.is_err()); // the schema's UNIQUE on name refuses it
+        assert!(matches!(result, Err(StoreError::NameTaken(_))));
+    }
+
+    #[test]
+    fn backup_key_under_another_name_rejected() {
+        let s = enrolled();
+        // Same laptop, a typo in the name: must not rename the device.
+        let result = s.enroll(&LAPTOP, "laptpo", &web(), b"cred-b", Alg::EdDsa, &[8; 32]);
+        assert!(matches!(result, Err(StoreError::EnrolledAs(name)) if name == "laptop"));
+        assert_eq!(s.device(&LAPTOP).unwrap().unwrap().name, "laptop");
+        assert_eq!(s.credentials(&LAPTOP).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_credential_rejected() {
+        let s = enrolled();
+        let result = s.enroll(&LAPTOP, "laptop", &web(), b"cred-a", Alg::EdDsa, &[7; 32]);
+        assert!(matches!(result, Err(StoreError::DuplicateCredential)));
+    }
+
+    #[test]
+    fn open_existing_does_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fidroh.db");
+        assert!(matches!(
+            Store::open_existing(&path),
+            Err(StoreError::Missing(_))
+        ));
+        assert!(!path.exists());
+        Store::open(&path).unwrap();
+        Store::open_existing(&path).unwrap();
     }
 
     #[test]

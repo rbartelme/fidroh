@@ -18,7 +18,7 @@ use crate::fido::{RP_ID, binding, check_public_key, verify};
 use crate::node::bind_endpoint;
 use crate::proto::{ALPN, Msg, read_msg, write_msg};
 use crate::routes::serve_streams;
-use crate::store::{Device, Store};
+use crate::store::{Device, Store, StoreError};
 
 #[derive(Debug, Clone)]
 struct Gate {
@@ -194,7 +194,13 @@ pub fn enroll(data_dir: &Path, name: &str, token: &str) -> Result<()> {
 
 /// `fidroh devices`: list enrolled devices.
 pub fn devices(data_dir: &Path) -> Result<()> {
-    let store = Store::open(&data_dir.join("fidroh.db"))?;
+    let store = match Store::open_existing(&data_dir.join("fidroh.db")) {
+        Err(StoreError::Missing(_)) => {
+            println!("no devices enrolled");
+            return Ok(());
+        }
+        other => other?,
+    };
     let devices = store.list()?;
     if devices.is_empty() {
         println!("no devices enrolled");
@@ -212,7 +218,7 @@ pub fn devices(data_dir: &Path) -> Result<()> {
 
 /// `fidroh remove`: revoke a device. Its next login is denied.
 pub fn remove(data_dir: &Path, name: &str) -> Result<()> {
-    let store = Store::open(&data_dir.join("fidroh.db"))?;
+    let store = Store::open_existing(&data_dir.join("fidroh.db"))?;
     let device = store
         .list()?
         .into_iter()

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use iroh::Endpoint;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use tokio::net::TcpStream;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 
 use crate::enroll::Enrollment;
@@ -132,24 +134,38 @@ impl Gate {
     }
 }
 
-/// `fidroh serve`: run the gate until Ctrl-C.
+/// Start accepting fidroh logins on `ep`. Split from `serve` so tests can pass their own endpoint.
+pub fn spawn_gate(ep: Endpoint, store: Arc<Store>, upstream: SocketAddr) -> Router {
+    let gate = Gate {
+        server_id: *ep.id().as_bytes(),
+        store,
+        upstream,
+    };
+    Router::builder(ep).accept(ALPN, gate).spawn()
+}
+
+/// `fidroh serve`: run the gate until Ctrl-C or SIGTERM.
 pub async fn serve(data_dir: &Path, upstream: SocketAddr) -> Result<()> {
     crate::keys::private_dir(data_dir)?;
     let store = Store::open(&data_dir.join("fidroh.db"))?;
     let ep = bind_endpoint(data_dir).await?;
     ep.online().await;
-    let gate = Gate {
-        server_id: *ep.id().as_bytes(),
-        store: Arc::new(store),
-        upstream,
-    };
     println!("serving, endpoint id:\n{}", ep.id());
     info!(%upstream, "forwarding authenticated streams");
     if TcpStream::connect(upstream).await.is_err() {
         warn!(%upstream, "nothing is answering upstream yet; routes will fail until it's up");
     }
-    let _router = Router::builder(ep).accept(ALPN, gate).spawn();
-    tokio::signal::ctrl_c().await?;
+    let router = spawn_gate(ep, Arc::new(store), upstream);
+
+    // systemd stops a service with SIGTERM, so it gets the same clean exit as Ctrl-C.
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = term.recv() => {}
+    }
+    info!("shutting down");
+    // Closes the endpoint too, so connected laptops are told instead of timing out.
+    router.shutdown().await?;
     Ok(())
 }
 

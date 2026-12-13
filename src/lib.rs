@@ -9,6 +9,9 @@ pub mod routes;
 pub mod server;
 pub mod store;
 
+#[cfg(test)]
+pub mod testkit;
+
 // Laptop-only: needs a FIDO2 security key, so it's left out of server builds.
 #[cfg(feature = "hardware")]
 pub mod authenticator;

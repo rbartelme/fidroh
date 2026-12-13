@@ -16,7 +16,7 @@ use crate::fido::{RP_ID, binding, verify};
 use crate::node::bind_endpoint;
 use crate::proto::{ALPN, Msg, read_msg, write_msg};
 use crate::routes::serve_streams;
-use crate::store::Store;
+use crate::store::{Device, Store};
 
 #[derive(Debug, Clone)]
 struct Gate {
@@ -31,7 +31,23 @@ impl ProtocolHandler for Gate {
         let who = conn.remote_id().to_string();
         let who = &who[..8];
 
-        match tokio::time::timeout(Duration::from_secs(90), self.login(&conn)).await {
+        // Unknown laptops are dropped here, before they ever get a challenge. They go
+        // to the log but not the audit table: a stranger must not be able to grow the database.
+        let device = match self.store.device(&peer) {
+            Ok(Some(device)) => device,
+            Ok(None) => {
+                warn!(peer = who, "denied: unknown device");
+                conn.close(1u32.into(), b"denied");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(peer = who, "denied: {e:#}");
+                conn.close(1u32.into(), b"denied");
+                return Ok(());
+            }
+        };
+
+        match tokio::time::timeout(Duration::from_secs(90), self.login(&conn, device)).await {
             Ok(Ok(routes)) => {
                 self.store.audit(&peer, "login", "ok");
                 info!(peer = who, ?routes, "logged in");
@@ -55,19 +71,17 @@ impl ProtocolHandler for Gate {
 }
 
 impl Gate {
-    /// Device check, then FIDO2 check. Returns the routes this laptop may use.
-    async fn login(&self, conn: &Connection) -> Result<Vec<String>> {
+    /// The FIDO2 check for an enrolled device. Returns the routes this laptop may use.
+    async fn login(&self, conn: &Connection, device: Device) -> Result<Vec<String>> {
         // QUIC already proved the peer holds the secret key for this id.
         let peer: [u8; 32] = *conn.remote_id().as_bytes();
 
-        // 1. Unknown laptops are dropped here, before they ever get a challenge.
-        let device = self.store.device(&peer)?.context("unknown device")?;
         let creds = self.store.credentials(&peer)?;
         if creds.is_empty() {
             bail!("device has no credentials");
         }
 
-        // 2. FIDO2: challenge, assertion, verify.
+        // Challenge, assertion, verify.
         let (mut send, mut recv) = conn.accept_bi().await?;
         let Msg::Hello { version: 1 } = read_msg(&mut recv).await? else {
             bail!("expected Hello version 1");

@@ -13,6 +13,8 @@ pub enum KeyError {
     WrongLength { path: String, len: usize },
     #[error("key file {path} is readable by other users; fix with: chmod 600 {path}")]
     TooOpen { path: String },
+    #[error("{path} is not a regular file")]
+    NotAFile { path: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -40,7 +42,11 @@ pub fn load_or_create(path: &Path) -> Result<SecretKey, KeyError> {
     let shown = path.display().to_string();
 
     if path.exists() {
-        let mode = fs::metadata(path)?.permissions().mode();
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(KeyError::NotAFile { path: shown });
+        }
+        let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
             return Err(KeyError::TooOpen { path: shown });
         }
@@ -65,6 +71,7 @@ pub fn load_or_create(path: &Path) -> Result<SecretKey, KeyError> {
         .mode(0o600)
         .open(path)?;
     file.write_all(&bytes)?;
+    file.sync_all()?; // on disk before anyone enrolls this identity
     Ok(SecretKey::from_bytes(&bytes))
 }
 
@@ -99,6 +106,18 @@ mod tests {
         assert!(matches!(
             load_or_create(&path),
             Err(KeyError::TooOpen { .. })
+        ));
+    }
+
+    #[test]
+    fn refuses_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.key");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            load_or_create(&path),
+            Err(KeyError::NotAFile { .. })
         ));
     }
 

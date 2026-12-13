@@ -14,7 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 
 use crate::enroll::Enrollment;
-use crate::fido::{RP_ID, binding, verify};
+use crate::fido::{RP_ID, binding, check_public_key, verify};
 use crate::node::bind_endpoint;
 use crate::proto::{ALPN, Msg, read_msg, write_msg};
 use crate::routes::serve_streams;
@@ -172,6 +172,8 @@ pub async fn serve(data_dir: &Path, upstream: SocketAddr) -> Result<()> {
 /// `fidroh enroll`: allow a laptop to log in, from its enrollment token.
 pub fn enroll(data_dir: &Path, name: &str, token: &str) -> Result<()> {
     let e = Enrollment::from_token(token)?;
+    check_public_key(e.alg, &e.public_key)
+        .with_context(|| format!("the token's {:?} public key is not valid", e.alg))?;
     crate::keys::private_dir(data_dir)?;
     let store = Store::open(&data_dir.join("fidroh.db"))?;
     store.enroll(
@@ -183,6 +185,10 @@ pub fn enroll(data_dir: &Path, name: &str, token: &str) -> Result<()> {
         &e.public_key,
     )?;
     println!("enrolled {name} ({:?} key)", e.alg);
+    println!(
+        "fingerprint: {}  (should match what `fidroh register` printed)",
+        e.fingerprint()
+    );
     Ok(())
 }
 

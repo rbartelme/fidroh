@@ -88,9 +88,31 @@ pub fn verify(
     Ok(count)
 }
 
+/// Checks that `public_key` is a usable key for `alg`, so a bad enrollment
+/// fails at the server's console instead of at the first login.
+pub fn check_public_key(alg: Alg, public_key: &[u8]) -> Result<(), VerifyError> {
+    match alg {
+        Alg::Es256 => es256_key(public_key).map(|_| ()),
+        Alg::EdDsa => eddsa_key(public_key).map(|_| ()),
+    }
+}
+
+fn es256_key(public_key: &[u8]) -> Result<p256::ecdsa::VerifyingKey, VerifyError> {
+    // Uncompressed SEC1 only: 0x04, then x and y. That's what authenticators hand out.
+    if public_key.len() != 65 {
+        return Err(VerifyError::BadKey);
+    }
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| VerifyError::BadKey)
+}
+
+fn eddsa_key(public_key: &[u8]) -> Result<ed25519_dalek::VerifyingKey, VerifyError> {
+    let bytes: [u8; 32] = public_key.try_into().map_err(|_| VerifyError::BadKey)?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| VerifyError::BadKey)
+}
+
 fn verify_es256(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Result<(), VerifyError> {
-    use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-    let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| VerifyError::BadKey)?;
+    use p256::ecdsa::{Signature, signature::Verifier};
+    let key = es256_key(public_key)?;
     let sig = Signature::from_der(signature)
         .map_err(|_| VerifyError::BadSigFormat)?
         .normalize_s();
@@ -98,9 +120,8 @@ fn verify_es256(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Result<(), V
 }
 
 fn verify_eddsa(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Result<(), VerifyError> {
-    use ed25519_dalek::{Signature, VerifyingKey};
-    let bytes: [u8; 32] = public_key.try_into().map_err(|_| VerifyError::BadKey)?;
-    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| VerifyError::BadKey)?;
+    use ed25519_dalek::Signature;
+    let key = eddsa_key(public_key)?;
     let sig = Signature::from_slice(signature).map_err(|_| VerifyError::BadSigFormat)?;
     key.verify_strict(msg, &sig)
         .map_err(|_| VerifyError::BadSignature)
@@ -244,6 +265,28 @@ mod tests {
                 Err(VerifyError::BadKey)
             );
         }
+    }
+
+    #[test]
+    fn check_public_key_accepts_real_keys_only() {
+        for alg in ALGS {
+            let good = SoftKey::new(alg).public_key();
+            assert_eq!(check_public_key(alg, &good), Ok(()));
+
+            let mut short = good.clone();
+            short.pop();
+            assert_eq!(check_public_key(alg, &short), Err(VerifyError::BadKey));
+        }
+        // The right length, but not a point on the curve.
+        let mut off_curve = SoftKey::new(Alg::Es256).public_key();
+        off_curve[64] ^= 1;
+        assert_eq!(
+            check_public_key(Alg::Es256, &off_curve),
+            Err(VerifyError::BadKey)
+        );
+        // A key of one kind labelled as the other.
+        let ed = SoftKey::new(Alg::EdDsa).public_key();
+        assert_eq!(check_public_key(Alg::Es256, &ed), Err(VerifyError::BadKey));
     }
 
     #[test]

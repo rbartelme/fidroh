@@ -21,14 +21,20 @@ pub fn register(data_dir: &Path) -> Result<()> {
     let key = load_or_create(&data_dir.join("secret.key"))?;
     let pin = rpassword::prompt_password("FIDO2 PIN: ")?;
     let (alg, credential_id, public_key) = authenticator::register(&pin)?;
-    let token = Enrollment {
+    let enrollment = Enrollment {
         endpoint_id: *key.public().as_bytes(),
         alg,
         credential_id,
         public_key,
-    }
-    .to_token();
-    println!("\nOn the server's console, run:\n  fidroh enroll <name> {token}");
+    };
+    println!(
+        "\nOn the server's console, run:\n  fidroh enroll <name> {}",
+        enrollment.to_token()
+    );
+    println!(
+        "\nfingerprint: {}  (`fidroh enroll` prints the same one if the token arrived intact)",
+        enrollment.fingerprint()
+    );
     Ok(())
 }
 

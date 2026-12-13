@@ -217,3 +217,154 @@ pub fn remove(data_dir: &Path, name: &str) -> Result<()> {
     println!("removed {name}; its next login will be denied");
     Ok(())
 }
+
+/// The whole gate, over real iroh endpoints in this process: no relays, no DNS, no hardware.
+#[cfg(test)]
+mod tests {
+    use iroh::RelayMode;
+    use iroh::endpoint::presets;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::login::login;
+    use crate::proto::Alg;
+    use crate::routes::forward_one;
+    use crate::testkit::SoftKey;
+
+    /// An endpoint that only talks over local sockets.
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// Stands in for the user's app: sends back whatever it receives.
+    async fn echo_upstream() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tcp.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A running server with an empty store, and a laptop that isn't enrolled yet.
+    struct Rig {
+        router: Router,
+        store: Arc<Store>,
+        laptop: Endpoint,
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            let store = Arc::new(Store::in_memory().unwrap());
+            let router = spawn_gate(endpoint().await, store.clone(), echo_upstream().await);
+            Rig {
+                router,
+                store,
+                laptop: endpoint().await,
+            }
+        }
+
+        /// Enroll the laptop with this key's public half, as `fidroh enroll` would.
+        fn enroll(&self, key: &SoftKey) {
+            self.store
+                .enroll(
+                    self.laptop.id().as_bytes(),
+                    "laptop",
+                    &["web".to_string()],
+                    &[1, 2, 3], // the credential id SoftKey puts in its assertions
+                    key.alg,
+                    &key.public_key(),
+                )
+                .unwrap();
+        }
+
+        /// Dial the server and run the login handshake, signing with `key`.
+        async fn login(&self, key: SoftKey) -> Result<Connection> {
+            let server = self.router.endpoint();
+            let conn = self.laptop.connect(server.addr(), ALPN).await?;
+            login(&conn, self.laptop.id(), server.id(), move |challenge, _| {
+                Ok(key.sign(challenge))
+            })
+            .await?;
+            Ok(conn)
+        }
+
+        fn stored_counter(&self) -> u32 {
+            self.store.credentials(self.laptop.id().as_bytes()).unwrap()[0]
+                .1
+                .sign_count
+        }
+    }
+
+    #[tokio::test]
+    async fn enrolled_key_logs_in_and_bytes_roundtrip() {
+        for alg in [Alg::Es256, Alg::EdDsa] {
+            let rig = Rig::new().await;
+            rig.enroll(&SoftKey::new(alg));
+            let conn = rig.login(SoftKey::new(alg)).await.unwrap();
+            assert_eq!(rig.stored_counter(), 1);
+            assert_eq!(rig.store.audit_count("login"), 1);
+
+            // One "browser" connection through the tunnel to the echo upstream.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut browser = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::spawn(forward_one(conn, tcp));
+
+            // Bigger than one frame or one packet, and not a repeating pattern.
+            let sent: Vec<u8> = (0..300_000u32).map(|i| (i * 31 + i / 7) as u8).collect();
+            let (mut r, mut w) = browser.split();
+            let write = async {
+                w.write_all(&sent).await.unwrap();
+                w.shutdown().await.unwrap();
+            };
+            let mut got = Vec::new();
+            let read = async { r.read_to_end(&mut got).await.unwrap() };
+            tokio::join!(write, read);
+            assert!(got == sent, "bytes changed in the tunnel");
+        }
+    }
+
+    #[tokio::test]
+    async fn stranger_is_rejected() {
+        let rig = Rig::new().await; // nobody enrolled
+        let err = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no challenge"), "got {err:#}");
+        // Strangers leave no rows behind.
+        assert_eq!(rig.store.audit_count("login_failed"), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_security_key_is_denied() {
+        let rig = Rig::new().await;
+        rig.enroll(&SoftKey::new(Alg::EdDsa));
+        let mut other = SoftKey::new(Alg::EdDsa);
+        other.seed = 8;
+        let err = rig.login(other).await.unwrap_err();
+        assert!(format!("{err:#}").contains("login denied"), "got {err:#}");
+        assert_eq!(rig.stored_counter(), 0);
+        assert_eq!(rig.store.audit_count("login"), 0);
+    }
+
+    #[tokio::test]
+    async fn replayed_counter_is_denied() {
+        let rig = Rig::new().await;
+        rig.enroll(&SoftKey::new(Alg::EdDsa));
+        rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap(); // counter 1
+        let err = rig.login(SoftKey::new(Alg::EdDsa)).await.unwrap_err(); // counter 1 again
+        assert!(format!("{err:#}").contains("login denied"), "got {err:#}");
+        assert_eq!(rig.stored_counter(), 1);
+    }
+}

@@ -227,6 +227,18 @@ impl Store {
             params![now(), &endpoint_id[..], event, detail],
         );
     }
+
+    /// How many audit rows have this event. Tests use it to see what the gate recorded.
+    #[cfg(test)]
+    pub fn audit_count(&self, event: &str) -> i64 {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT count(*) FROM audit_log WHERE event = ?1",
+            params![event],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
 }
 
 /// Create the db file as 0600, or tighten an existing one, before SQLite opens it.
